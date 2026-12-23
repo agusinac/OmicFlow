@@ -1,0 +1,215 @@
+## Circular Stacked barplot of top 15 genera
+### Adapted from: https://r-graph-gallery.com/299-circular-stacked-barplot.html
+#--------------------------------------------------------------------------------------------------
+
+circular_composition_plot <- function(
+    data,
+    feature_palette,
+    feature_rank,
+    block_columns,
+    block_levels = NULL,
+    block_palette = NULL,
+    empty_bar = 2,
+    rect_nudge = 0.5
+  ) {
+
+  ## Error handling
+  #--------------------------------------------------------------------#
+
+  if (!inherits(data, "data.frame") && !inherits(data, "data.table"))
+    cli::cli_abort("{.val data} must be a {.cls data.frame} or {.cls data.table}.")
+
+  if (!is.character(feature_palette)) {
+    cli::cli_abort("{.val feature_palette} needs to contain characters.")
+  } else if (!is.color(feature_palette)) {
+    cli::cli_abort("{.val feature_palette} contains invalid colors.")
+  }
+
+  if (!is.character(feature_rank) || length(feature_rank) != 1) {
+    cli::cli_abort("{.val feature_rank} needs to contain characters with length of 1.")
+  } else if (!column_exists(feature_rank, data)) {
+    cli::cli_abort("The {.val {feature_rank}} column does not exist in the provided {.val data}.")
+  }
+
+  if (!column_exists("SAMPLE_ID", data))
+    cli::cli_abort("The column {.val SAMPLE_ID} needs to exist within the provided {.val data}.")
+
+  if (!column_exists("value", data))
+    cli::cli_abort("The column {.val value} needs to exist within the provided {.val data}.")
+
+  if (missing(block_columns)) {
+    if (!is.character(block_columns)) {
+      cli::cli_abort("{.val block_columns} must contain characters")
+    } else if (!column_exists(block_columns, data)) {
+      cli::cli_abort("The specified {.val {block_columns}} does not exist in the provided {.val data}.")
+    }
+  }
+
+  if (is.null(block_palette)) {
+    cli::cli_alert_warning("{.arg block_palette} is not supplied, using custom RColorBrewer Palette {.val Set1}")
+    block_palette <- RColorBrewer::brewer.pal(9, "Set1")
+  } else {
+    if (!is.character(block_palette)) {
+      cli::cli_abort("{.val block_palette} needs to contain characters.")
+    } else if (!is.color(block_palette)) {
+      cli::cli_abort("{.val block_palette} contains invalid colors.")
+    }
+  }
+
+
+
+  ## MAIN
+  #--------------------------------------------------------------------#
+  tmp_dt <- data.table::copy(data)
+  tmp_dt[, block := do.call(paste, c(.SD, sep = "_")), .SDcols = block_columns]
+
+  if (is.null(block_levels)) {
+    cli::cli_alert_warning("{.arg block_levels} is missing and will be automatically created!")
+
+    block_levels <- sort(unique(tmp_dt$block))
+  }
+  tmp_dt[, block := factor(block, levels = block_levels)]
+
+  ## Order by largest genera (top of `names(palette)`)
+  key <- tmp_dt[tmp_dt[[ feature_rank ]] == names(feature_palette)[1], .(value = value), by = .(block, SAMPLE_ID)]
+  ord <- key[order(value, decreasing = T), .SD, by = .(block, SAMPLE_ID)]
+  tmp_dt[, "SAMPLE_ID" := factor(SAMPLE_ID, levels = unique(ord$SAMPLE_ID))]
+
+  ## Adding spacers
+  nObsType <- nlevels(as.factor(tmp_dt[[ feature_rank ]]))
+  to_add <- data.table( matrix(NA, empty_bar * nlevels(tmp_dt$block) * nObsType, ncol(tmp_dt)))
+  colnames(to_add) <- colnames(tmp_dt)
+  to_add[, "block" := rep(levels(tmp_dt$block), each = empty_bar * nObsType)]
+  df_new <- rbind(tmp_dt, to_add)
+  setorder(df_new, block, SAMPLE_ID)
+
+  ## Add plotting id
+  df_new[, "id" := rep( seq_len(.N / nObsType), each = nObsType)]
+
+  # prepare a data frame for base lines
+  base_data <- df_new[, .(
+    start = min(id),
+    end = max(id) - empty_bar
+  ), by = block][, title := mean(c(start, end))]
+
+  ## Split block into original groups
+  len_block_columns <- length(block_columns)
+  base_data[, (block_columns) := tstrsplit(block, "_", fixed = TRUE)]
+
+  ## Create list of palettes
+  level_list <- lapply(block_columns, function(col) { unique(base_data[[col]]) })
+  n_levels <- lengths(level_list)
+
+  grp <- rep(seq_along(n_levels), times = n_levels)
+  color_chunks <- base::split(cols, grp)
+  pals <- Map(stats::setNames, color_chunks, level_list)
+  names(pals) <- block_columns
+
+  ## check if sum is not higher move this code more upwards
+  if (length(block_palette) < sum(n_levels)) {
+    cli::cli_abort("Do something!")
+  }
+
+  ## BASE PLOT
+  plt <- ggplot(df_new) +
+    # Stacked bars of taxonomy
+    geom_bar(
+      mapping = aes(
+        x = factor(id),
+        y = value,
+        fill = .data[[feature_rank]]
+      ),
+      stat = "identity",
+      position = "fill",
+      width = 1
+    ) +
+    scale_fill_manual(
+      values = feature_palette,
+      na.translate = FALSE,
+      name = feature_rank
+    )
+
+  ## Adding labels
+  bar_h <- 0.05
+  gap   <- 0.02
+  ymax_prev <- 1
+  for (i in seq_along(block_columns)) {
+    blck_name <- block_columns[i]
+
+    if (i == 1) {
+      # inner label
+      ymin <- -gap - bar_h
+      ymax <- -gap
+
+    } else {
+      # outer rings, stacked
+      ymin <- ymax_prev + gap
+      ymax <- ymin + bar_h
+      ymax_prev <- ymax
+    }
+
+    plt <- plt +
+      ggnewscale::new_scale_fill() +
+      geom_rect(
+        data = base_data,
+        aes(
+          xmin = start + empty_bar - rect_nudge,
+          xmax = end   + empty_bar + rect_nudge,
+          fill = !!rlang::sym(blck_name)
+        ),
+        ymin = ymin, ymax = ymax,
+        inherit.aes = FALSE
+      ) +
+      scale_fill_manual(
+        values = pals[[blck_name]],
+        na.translate = FALSE,
+        name = blck_name
+      )
+    }
+
+    # Add a y-axis intervals; 0 - 0.25 - 0.50 - 0.75 - 1.0
+    # geom_segment(data=grid_data, aes(x = end, y = 0, xend = start, yend = 0), colour = "grey", alpha=0.8, linewidth=0.3, inherit.aes = FALSE ) +
+    # geom_segment(data=grid_data, aes(x = end, y = 0.25, xend = start, yend = 0.25), colour = "grey", alpha=0.8, linewidth=0.3, inherit.aes = FALSE ) +
+    # geom_segment(data=grid_data, aes(x = end, y = 0.50, xend = start, yend = 0.50), colour = "grey", alpha=0.8, linewidth=0.3, inherit.aes = FALSE ) +
+    # geom_segment(data=grid_data, aes(x = end, y = 0.75, xend = start, yend = 0.75), colour = "grey", alpha=0.8, linewidth=0.3, inherit.aes = FALSE ) +
+    # geom_segment(data=grid_data, aes(x = end, y = 1.0, xend = start, yend = 1.0), colour = "grey", alpha=0.8, linewidth=0.3, inherit.aes = FALSE ) +
+
+    # Add text showing the y-axis
+    # ggplot2::annotate(
+    #   "text",
+    #   x = rep(2.5, 5),
+    #   y = c(0, 0.25, 0.5, 0.75, 1.0),
+    #   label = c("0", "0.25", "0.50", "0.75", "1.0"),
+    #   color="black",
+    #   size=2,
+    #   angle=0,
+    #   fontface="bold",
+    #   hjust=1
+    # ) +
+    # Turn into a radial with hole
+    plt <- plt +
+      coord_radial(
+        theta = "x",
+        inner.radius = 0.25,
+        rotate.angle = FALSE,
+        expand = FALSE,
+        clip = "off"
+      ) +
+      theme_void() +
+      theme(
+        legend.position = "right",
+        legend.text = element_text(size = 14),
+        legend.title = element_text(size = 16, face = "bold"),
+        axis.text = element_blank(),
+        axis.title = element_blank(),
+        panel.grid = element_blank(),
+        plot.margin = margin(t = -10, r = 1, b = -10, l = -2, unit = "cm")
+      )
+  return(list(
+    data = df_new,
+    label_data = base_data,
+    block_levels = block_levels,
+    block_palette = pals,
+    plot = plt
+  ))
+  }
